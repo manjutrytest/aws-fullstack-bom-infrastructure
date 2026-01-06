@@ -1,0 +1,21 @@
+resource_type,resource_name,environment,stack_name,cidr_block,instance_type,storage_size,enabled,region,description,domain_name,framework,build_command,output_dir
+vpc,main-vpc,development,network-stack,10.0.0.0/16,,,true,eu-north-1,Main VPC for development environment,,,,
+subnet,public-subnet-1a,development,network-stack,10.0.1.0/24,,,true,eu-north-1,Public subnet in AZ 1a,,,,
+subnet,public-subnet-1b,development,network-stack,10.0.2.0/24,,,true,eu-north-1,Public subnet in AZ 1b,,,,
+subnet,private-subnet-1a,development,network-stack,10.0.10.0/24,,,true,eu-north-1,Private subnet in AZ 1a,,,,
+subnet,private-subnet-1b,development,network-stack,10.0.20.0/24,,,true,eu-north-1,Private subnet in AZ 1b,,,,
+igw,main-igw,development,network-stack,,,,true,eu-north-1,Internet Gateway for public access,,,,
+natgw,nat-gateway-1a,development,network-stack,,,,true,eu-north-1,NAT Gateway for private subnet access,,,,
+ec2,api-server-1,development,compute-stack,,t3.medium,40,true,eu-north-1,Primary API server in private subnet,,,,
+ec2,api-server-2,development,compute-stack,,t3.medium,40,false,eu-north-1,Secondary API server for scaling,,,,
+alb,api-loadbalancer,development,compute-stack,,,,true,eu-north-1,Application Load Balancer for API,,,,
+rds,app-database,development,database-stack,,db.t3.micro,20,true,eu-north-1,PostgreSQL database for application,,,,
+s3,backend-storage,development,storage-stack,,,,true,eu-north-1,Backend application storage bucket,,,,
+s3,frontend-hosting,development,frontend-stack,,,,true,eu-north-1,Frontend static website hosting,,,npm run build,build
+cloudfront,main-distribution,development,frontend-stack,,,,true,eu-north-1,CloudFront distribution for frontend,,react,,
+acm,ssl-certificate,development,frontend-stack,,,,false,eu-north-1,SSL certificate for custom domain,example.com,,,
+route53,custom-domain,development,frontend-stack,,,,false,eu-north-1,Route 53 hosted zone,example.com,,,
+codebuild,frontend-build,development,pipeline-stack,,,,true,eu-north-1,CodeBuild project for frontend,,react,npm run build,build
+codepipeline,frontend-pipeline,development,pipeline-stack,,,,true,eu-north-1,CodePipeline for frontend deployment,,,,
+waf,web-firewall,development,security-stack,,,,false,eu-north-1,Web Application Firewall,,,,
+elasticache,redis-cache,development,database-stack,,cache.t3.micro,,false,eu-north-1,Redis cache for sessions,,,,

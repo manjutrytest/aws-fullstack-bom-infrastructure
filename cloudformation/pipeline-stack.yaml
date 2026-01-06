@@ -1,0 +1,363 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CI/CD Pipeline stack - CodeBuild, CodePipeline for frontend deployment'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: development
+    Description: Environment name
+  
+  CreateCodeBuild:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create CodeBuild project
+  
+  CreateCodePipeline:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create CodePipeline
+  
+  FrontendStackName:
+    Type: String
+    Default: frontend-stack
+    Description: Name of the frontend stack
+  
+  GitHubRepository:
+    Type: String
+    Default: ''
+    Description: GitHub repository (owner/repo)
+  
+  GitHubBranch:
+    Type: String
+    Default: main
+    Description: GitHub branch to deploy
+  
+  BuildCommand:
+    Type: String
+    Default: 'npm run build'
+    Description: Build command for frontend
+  
+  OutputDirectory:
+    Type: String
+    Default: build
+    Description: Build output directory
+  
+  Framework:
+    Type: String
+    Default: react
+    AllowedValues: [react, vue, angular, static]
+    Description: Frontend framework
+
+Conditions:
+  ShouldCreateCodeBuild: !Equals [!Ref CreateCodeBuild, 'true']
+  ShouldCreateCodePipeline: !Equals [!Ref CreateCodePipeline, 'true']
+  HasGitHubRepo: !Not [!Equals [!Ref GitHubRepository, '']]
+
+Resources:
+  # IAM Role for CodeBuild
+  CodeBuildServiceRole:
+    Type: AWS::IAM::Role
+    Condition: ShouldCreateCodeBuild
+    Properties:
+      RoleName: !Sub '${Environment}-CodeBuildServiceRole'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchLogsFullAccess
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub
+                    - '${BucketArn}/*'
+                    - BucketArn:
+                        Fn::ImportValue: !Sub '${FrontendStackName}-FrontendBucketArn'
+                  - Fn::ImportValue: !Sub '${FrontendStackName}-FrontendBucketArn'
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Sub 'arn:aws:s3:::codepipeline-${AWS::Region}-*'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub 'arn:aws:s3:::codepipeline-${AWS::Region}-*/*'
+        - PolicyName: CloudFrontAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudfront:CreateInvalidation
+                  - cloudfront:GetInvalidation
+                  - cloudfront:ListInvalidations
+                Resource:
+                  - !Sub
+                    - 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${DistributionId}'
+                    - DistributionId:
+                        Fn::ImportValue: !Sub '${FrontendStackName}-CloudFrontDistributionId'
+
+  # CodeBuild Project
+  FrontendBuildProject:
+    Type: AWS::CodeBuild::Project
+    Condition: ShouldCreateCodeBuild
+    Properties:
+      Name: !Sub '${Environment}-frontend-build'
+      Description: !Sub 'Build project for ${Framework} frontend'
+      ServiceRole: !GetAtt CodeBuildServiceRole.Arn
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
+        EnvironmentVariables:
+          - Name: ENVIRONMENT
+            Value: !Ref Environment
+          - Name: FRAMEWORK
+            Value: !Ref Framework
+          - Name: BUILD_COMMAND
+            Value: !Ref BuildCommand
+          - Name: OUTPUT_DIR
+            Value: !Ref OutputDirectory
+          - Name: S3_BUCKET
+            Value:
+              Fn::ImportValue: !Sub '${FrontendStackName}-FrontendBucketName'
+          - Name: CLOUDFRONT_DISTRIBUTION_ID
+            Value:
+              Fn::ImportValue: !Sub '${FrontendStackName}-CloudFrontDistributionId'
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            install:
+              runtime-versions:
+                nodejs: 18
+              commands:
+                - echo Installing dependencies...
+                - cd frontend
+                - npm ci
+            pre_build:
+              commands:
+                - echo Pre-build phase started on `date`
+                - echo Framework: $FRAMEWORK
+                - echo Build command: $BUILD_COMMAND
+                - echo Output directory: $OUTPUT_DIR
+            build:
+              commands:
+                - echo Build started on `date`
+                - $BUILD_COMMAND
+                - echo Build completed on `date`
+            post_build:
+              commands:
+                - echo Post-build phase started on `date`
+                - echo Syncing to S3 bucket $S3_BUCKET
+                - aws s3 sync $OUTPUT_DIR/ s3://$S3_BUCKET/ --delete
+                - echo Creating CloudFront invalidation
+                - aws cloudfront create-invalidation --distribution-id $CLOUDFRONT_DISTRIBUTION_ID --paths "/*"
+                - echo Deployment completed on `date`
+          artifacts:
+            files:
+              - '**/*'
+            base-directory: frontend/$OUTPUT_DIR
+            name: frontend-build-$(date +%Y-%m-%d-%H-%M-%S)
+      TimeoutInMinutes: 15
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: FrontendBuild
+        - Key: Framework
+          Value: !Ref Framework
+
+  # IAM Role for CodePipeline
+  CodePipelineServiceRole:
+    Type: AWS::IAM::Role
+    Condition: ShouldCreateCodePipeline
+    Properties:
+      RoleName: !Sub '${Environment}-CodePipelineServiceRole'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codepipeline.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PipelineExecutionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetBucketVersioning
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                Resource:
+                  - !Sub '${ArtifactStore}/*'
+                  - !GetAtt ArtifactStore.Arn
+              - Effect: Allow
+                Action:
+                  - codebuild:BatchGetBuilds
+                  - codebuild:StartBuild
+                Resource: !GetAtt FrontendBuildProject.Arn
+              - Effect: Allow
+                Action:
+                  - codestar-connections:UseConnection
+                Resource: !Ref GitHubConnection
+
+  # S3 Bucket for Pipeline Artifacts
+  ArtifactStore:
+    Type: AWS::S3::Bucket
+    Condition: ShouldCreateCodePipeline
+    Properties:
+      BucketName: !Sub '${Environment}-pipeline-artifacts-${AWS::AccountId}-${AWS::Region}'
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldArtifacts
+            Status: Enabled
+            ExpirationInDays: 30
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: PipelineArtifacts
+
+  # CodeStar Connection for GitHub
+  GitHubConnection:
+    Type: AWS::CodeStarConnections::Connection
+    Condition: ShouldCreateCodePipeline
+    Properties:
+      ConnectionName: !Sub '${Environment}-github-connection'
+      ProviderType: GitHub
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: GitHubIntegration
+
+  # CodePipeline
+  FrontendPipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Condition: ShouldCreateCodePipeline
+    Properties:
+      Name: !Sub '${Environment}-frontend-pipeline'
+      RoleArn: !GetAtt CodePipelineServiceRole.Arn
+      ArtifactStore:
+        Type: S3
+        Location: !Ref ArtifactStore
+      Stages:
+        - Name: Source
+          Actions:
+            - Name: SourceAction
+              ActionTypeId:
+                Category: Source
+                Owner: AWS
+                Provider: CodeStarSourceConnection
+                Version: '1'
+              Configuration:
+                ConnectionArn: !Ref GitHubConnection
+                FullRepositoryId: !Ref GitHubRepository
+                BranchName: !Ref GitHubBranch
+                OutputArtifactFormat: CODE_ZIP
+              OutputArtifacts:
+                - Name: SourceOutput
+        - Name: Build
+          Actions:
+            - Name: BuildAction
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: '1'
+              Configuration:
+                ProjectName: !Ref FrontendBuildProject
+              InputArtifacts:
+                - Name: SourceOutput
+              OutputArtifacts:
+                - Name: BuildOutput
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: FrontendDeployment
+        - Key: Framework
+          Value: !Ref Framework
+
+  # CloudWatch Log Group for CodeBuild
+  CodeBuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: ShouldCreateCodeBuild
+    Properties:
+      LogGroupName: !Sub '/aws/codebuild/${Environment}-frontend-build'
+      RetentionInDays: 14
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: BuildLogs
+
+Outputs:
+  CodeBuildProjectName:
+    Description: Name of the CodeBuild project
+    Value: !If [ShouldCreateCodeBuild, !Ref FrontendBuildProject, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-CodeBuildProjectName'
+    Condition: ShouldCreateCodeBuild
+
+  CodeBuildProjectArn:
+    Description: ARN of the CodeBuild project
+    Value: !If [ShouldCreateCodeBuild, !GetAtt FrontendBuildProject.Arn, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-CodeBuildProjectArn'
+    Condition: ShouldCreateCodeBuild
+
+  CodePipelineName:
+    Description: Name of the CodePipeline
+    Value: !If [ShouldCreateCodePipeline, !Ref FrontendPipeline, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-CodePipelineName'
+    Condition: ShouldCreateCodePipeline
+
+  GitHubConnectionArn:
+    Description: ARN of the GitHub connection
+    Value: !If [ShouldCreateCodePipeline, !Ref GitHubConnection, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-GitHubConnectionArn'
+    Condition: ShouldCreateCodePipeline
+
+  ArtifactStoreBucket:
+    Description: S3 bucket for pipeline artifacts
+    Value: !If [ShouldCreateCodePipeline, !Ref ArtifactStore, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-ArtifactStoreBucket'
+    Condition: ShouldCreateCodePipeline

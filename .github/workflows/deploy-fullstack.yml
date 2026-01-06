@@ -1,0 +1,351 @@
+name: Deploy Fullstack BOM Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      bom_file:
+        description: 'BOM CSV file path'
+        required: true
+        default: 'bom/fullstack-bom.csv'
+        type: string
+      environment:
+        description: 'Target environment'
+        required: true
+        default: 'development'
+        type: choice
+        options:
+          - development
+          - staging
+          - production
+      dry_run:
+        description: 'Dry run (create change sets only)'
+        required: false
+        default: false
+        type: boolean
+      deploy_frontend_only:
+        description: 'Deploy frontend components only'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  AWS_REGION: eu-north-1
+  AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  parse-bom:
+    runs-on: ubuntu-latest
+    outputs:
+      deployment-manifest: ${{ steps.parse.outputs.deployment-manifest }}
+      frontend-config: ${{ steps.parse.outputs.frontend-config }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install pyyaml
+
+      - name: Parse BOM and generate parameters
+        id: parse
+        run: |
+          echo "🔍 Parsing BOM file: ${{ inputs.bom_file }}"
+          python scripts/fullstack-bom-parser.py "${{ inputs.bom_file }}" "${{ inputs.environment }}"
+          
+          # Read deployment manifest
+          MANIFEST=$(cat parameters/deployment-manifest.json | jq -c .)
+          echo "deployment-manifest=$MANIFEST" >> $GITHUB_OUTPUT
+          
+          # Read frontend config
+          FRONTEND_CONFIG=$(cat parameters/deployment-manifest.json | jq -c '.frontend_config')
+          echo "frontend-config=$FRONTEND_CONFIG" >> $GITHUB_OUTPUT
+          
+          echo "✅ BOM parsing completed"
+
+      - name: Upload parameters as artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloudformation-parameters
+          path: parameters/
+          retention-days: 7
+
+      - name: Upload frontend buildspec
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-buildspec
+          path: frontend/buildspec.yml
+          retention-days: 7
+
+  deploy-infrastructure:
+    needs: parse-bom
+    runs-on: ubuntu-latest
+    if: ${{ !inputs.deploy_frontend_only }}
+    environment: ${{ inputs.environment }}
+    strategy:
+      matrix:
+        stack: ${{ fromJson(needs.parse-bom.outputs.deployment-manifest).deployment_order }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download parameters
+        uses: actions/download-artifact@v4
+        with:
+          name: cloudformation-parameters
+          path: parameters/
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/GitHubActionsFullstackBOMRole
+          role-session-name: GitHubActions-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Check if stack has resources
+        id: check-stack
+        run: |
+          PARAM_FILE="parameters/${{ matrix.stack }}-parameters.json"
+          if [ -f "$PARAM_FILE" ]; then
+            # Check if any Create* parameter is true
+            HAS_RESOURCES=$(jq -r '.[] | select(.ParameterKey | startswith("Create")) | select(.ParameterValue == "true") | .ParameterKey' "$PARAM_FILE" | wc -l)
+            if [ "$HAS_RESOURCES" -gt 0 ]; then
+              echo "has-resources=true" >> $GITHUB_OUTPUT
+              echo "✅ Stack ${{ matrix.stack }} has resources to deploy"
+            else
+              echo "has-resources=false" >> $GITHUB_OUTPUT
+              echo "⏭️ Stack ${{ matrix.stack }} has no resources enabled"
+            fi
+          else
+            echo "has-resources=false" >> $GITHUB_OUTPUT
+            echo "⏭️ No parameter file found for ${{ matrix.stack }}"
+          fi
+
+      - name: Create/Update CloudFormation Stack
+        if: steps.check-stack.outputs.has-resources == 'true'
+        run: |
+          STACK_NAME="${{ matrix.stack }}"
+          TEMPLATE_FILE="cloudformation/${{ matrix.stack }}.yaml"
+          PARAM_FILE="parameters/${{ matrix.stack }}-parameters.json"
+          
+          echo "🚀 Deploying stack: $STACK_NAME"
+          echo "📄 Template: $TEMPLATE_FILE"
+          echo "⚙️ Parameters: $PARAM_FILE"
+          
+          if [ "${{ inputs.dry_run }}" == "true" ]; then
+            echo "🔍 Creating change set (dry run mode)"
+            aws cloudformation create-change-set \
+              --stack-name "$STACK_NAME" \
+              --template-body "file://$TEMPLATE_FILE" \
+              --parameters "file://$PARAM_FILE" \
+              --capabilities CAPABILITY_NAMED_IAM \
+              --change-set-name "github-actions-$(date +%Y%m%d-%H%M%S)" \
+              --tags Key=Environment,Value=${{ inputs.environment }} \
+                     Key=DeployedBy,Value=GitHubActions \
+                     Key=Repository,Value=${{ github.repository }} \
+                     Key=CommitSha,Value=${{ github.sha }}
+          else
+            echo "🚀 Deploying stack"
+            aws cloudformation deploy \
+              --stack-name "$STACK_NAME" \
+              --template-file "$TEMPLATE_FILE" \
+              --parameter-overrides file://"$PARAM_FILE" \
+              --capabilities CAPABILITY_NAMED_IAM \
+              --tags Environment=${{ inputs.environment }} \
+                     DeployedBy=GitHubActions \
+                     Repository=${{ github.repository }} \
+                     CommitSha=${{ github.sha }} \
+              --no-fail-on-empty-changeset
+          fi
+
+      - name: Get stack outputs
+        if: steps.check-stack.outputs.has-resources == 'true' && !inputs.dry_run
+        run: |
+          echo "📊 Stack outputs for ${{ matrix.stack }}:"
+          aws cloudformation describe-stacks \
+            --stack-name "${{ matrix.stack }}" \
+            --query 'Stacks[0].Outputs[*].[OutputKey,OutputValue]' \
+            --output table || echo "No outputs available"
+
+  deploy-frontend-app:
+    needs: [parse-bom, deploy-infrastructure]
+    runs-on: ubuntu-latest
+    if: always() && (needs.deploy-infrastructure.result == 'success' || inputs.deploy_frontend_only)
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download parameters
+        uses: actions/download-artifact@v4
+        with:
+          name: cloudformation-parameters
+          path: parameters/
+
+      - name: Download buildspec
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-buildspec
+          path: frontend/
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          cache-dependency-path: frontend/package.json
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/GitHubActionsFullstackBOMRole
+          role-session-name: GitHubActions-Frontend-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Check if frontend should be deployed
+        id: check-frontend
+        run: |
+          FRONTEND_PARAMS="parameters/frontend-stack-parameters.json"
+          if [ -f "$FRONTEND_PARAMS" ]; then
+            CREATE_BUCKET=$(jq -r '.[] | select(.ParameterKey == "CreateFrontendBucket") | .ParameterValue' "$FRONTEND_PARAMS")
+            if [ "$CREATE_BUCKET" == "true" ]; then
+              echo "should-deploy=true" >> $GITHUB_OUTPUT
+              BUCKET_NAME=$(jq -r '.[] | select(.ParameterKey == "FrontendBucketName") | .ParameterValue' "$FRONTEND_PARAMS")
+              echo "bucket-name=$BUCKET_NAME" >> $GITHUB_OUTPUT
+              
+              # Get CloudFront distribution ID if available
+              CLOUDFRONT_ID=""
+              if aws cloudformation describe-stacks --stack-name frontend-stack --query 'Stacks[0].Outputs[?OutputKey==`CloudFrontDistributionId`].OutputValue' --output text 2>/dev/null; then
+                CLOUDFRONT_ID=$(aws cloudformation describe-stacks --stack-name frontend-stack --query 'Stacks[0].Outputs[?OutputKey==`CloudFrontDistributionId`].OutputValue' --output text)
+              fi
+              echo "cloudfront-id=$CLOUDFRONT_ID" >> $GITHUB_OUTPUT
+              
+              echo "✅ Frontend deployment enabled"
+              echo "🪣 S3 Bucket: $BUCKET_NAME"
+              echo "🌐 CloudFront ID: $CLOUDFRONT_ID"
+            else
+              echo "should-deploy=false" >> $GITHUB_OUTPUT
+              echo "⏭️ Frontend bucket creation disabled"
+            fi
+          else
+            echo "should-deploy=false" >> $GITHUB_OUTPUT
+            echo "⏭️ No frontend parameters found"
+          fi
+
+      - name: Install frontend dependencies
+        if: steps.check-frontend.outputs.should-deploy == 'true'
+        working-directory: frontend
+        run: |
+          if [ -f "package.json" ]; then
+            echo "📦 Installing frontend dependencies"
+            npm ci
+          else
+            echo "⚠️ No package.json found, creating sample React app"
+            npx create-react-app . --template typescript
+            npm ci
+          fi
+
+      - name: Build frontend application
+        if: steps.check-frontend.outputs.should-deploy == 'true'
+        working-directory: frontend
+        env:
+          REACT_APP_ENVIRONMENT: ${{ inputs.environment }}
+          REACT_APP_API_URL: ${{ format('https://{0}', steps.get-api-url.outputs.api-url) }}
+        run: |
+          FRONTEND_CONFIG='${{ needs.parse-bom.outputs.frontend-config }}'
+          BUILD_COMMAND=$(echo "$FRONTEND_CONFIG" | jq -r '.build_command // "npm run build"')
+          
+          echo "🏗️ Building frontend with command: $BUILD_COMMAND"
+          eval "$BUILD_COMMAND"
+          
+          OUTPUT_DIR=$(echo "$FRONTEND_CONFIG" | jq -r '.output_directory // "build"')
+          echo "📁 Build output directory: $OUTPUT_DIR"
+          
+          if [ -d "$OUTPUT_DIR" ]; then
+            echo "✅ Build completed successfully"
+            ls -la "$OUTPUT_DIR"
+          else
+            echo "❌ Build output directory not found"
+            exit 1
+          fi
+
+      - name: Deploy to S3
+        if: steps.check-frontend.outputs.should-deploy == 'true'
+        working-directory: frontend
+        run: |
+          FRONTEND_CONFIG='${{ needs.parse-bom.outputs.frontend-config }}'
+          OUTPUT_DIR=$(echo "$FRONTEND_CONFIG" | jq -r '.output_directory // "build"')
+          BUCKET_NAME="${{ steps.check-frontend.outputs.bucket-name }}"
+          
+          echo "🚀 Deploying to S3 bucket: $BUCKET_NAME"
+          aws s3 sync "$OUTPUT_DIR/" "s3://$BUCKET_NAME/" --delete
+          echo "✅ S3 deployment completed"
+
+      - name: Invalidate CloudFront cache
+        if: steps.check-frontend.outputs.should-deploy == 'true' && steps.check-frontend.outputs.cloudfront-id != ''
+        run: |
+          CLOUDFRONT_ID="${{ steps.check-frontend.outputs.cloudfront-id }}"
+          echo "🔄 Creating CloudFront invalidation: $CLOUDFRONT_ID"
+          aws cloudfront create-invalidation \
+            --distribution-id "$CLOUDFRONT_ID" \
+            --paths "/*"
+          echo "✅ CloudFront invalidation created"
+
+      - name: Get website URL
+        if: steps.check-frontend.outputs.should-deploy == 'true'
+        run: |
+          echo "🌐 Getting website URL"
+          WEBSITE_URL=$(aws cloudformation describe-stacks \
+            --stack-name frontend-stack \
+            --query 'Stacks[0].Outputs[?OutputKey==`WebsiteURL`].OutputValue' \
+            --output text 2>/dev/null || echo "")
+          
+          if [ -n "$WEBSITE_URL" ]; then
+            echo "✅ Website deployed successfully!"
+            echo "🔗 Website URL: $WEBSITE_URL"
+          else
+            BUCKET_NAME="${{ steps.check-frontend.outputs.bucket-name }}"
+            echo "🔗 S3 Website URL: http://$BUCKET_NAME.s3-website-${{ env.AWS_REGION }}.amazonaws.com"
+          fi
+
+  deployment-summary:
+    needs: [parse-bom, deploy-infrastructure, deploy-frontend-app]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Deployment Summary
+        run: |
+          echo "## 🚀 Fullstack Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment:** ${{ inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "**BOM File:** ${{ inputs.bom_file }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Dry Run:** ${{ inputs.dry_run }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Frontend Only:** ${{ inputs.deploy_frontend_only }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          
+          if [ "${{ needs.deploy-infrastructure.result }}" == "success" ]; then
+            echo "✅ **Infrastructure Deployment:** Success" >> $GITHUB_STEP_SUMMARY
+          elif [ "${{ needs.deploy-infrastructure.result }}" == "skipped" ]; then
+            echo "⏭️ **Infrastructure Deployment:** Skipped (Frontend only)" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "❌ **Infrastructure Deployment:** Failed" >> $GITHUB_STEP_SUMMARY
+          fi
+          
+          if [ "${{ needs.deploy-frontend-app.result }}" == "success" ]; then
+            echo "✅ **Frontend Deployment:** Success" >> $GITHUB_STEP_SUMMARY
+          elif [ "${{ needs.deploy-frontend-app.result }}" == "skipped" ]; then
+            echo "⏭️ **Frontend Deployment:** Skipped" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "❌ **Frontend Deployment:** Failed" >> $GITHUB_STEP_SUMMARY
+          fi
+          
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Deployment completed at:** $(date -u)" >> $GITHUB_STEP_SUMMARY

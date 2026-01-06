@@ -1,0 +1,287 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Database infrastructure stack - RDS, ElastiCache'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: development
+    Description: Environment name
+  
+  NetworkStackName:
+    Type: String
+    Default: network-stack
+    Description: Name of the network stack
+  
+  CreateDatabase:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create RDS database
+  
+  CreateCache:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create ElastiCache cluster
+  
+  DatabaseInstanceType:
+    Type: String
+    Default: db.t3.micro
+    Description: RDS instance type
+  
+  DatabaseStorage:
+    Type: Number
+    Default: 20
+    Description: RDS storage size in GB
+  
+  CacheInstanceType:
+    Type: String
+    Default: cache.t3.micro
+    Description: ElastiCache instance type
+  
+  DatabaseEngine:
+    Type: String
+    Default: postgres
+    AllowedValues: [postgres, mysql]
+    Description: Database engine
+  
+  DatabaseName:
+    Type: String
+    Default: appdb
+    Description: Database name
+  
+  DatabaseUsername:
+    Type: String
+    Default: dbadmin
+    Description: Database username
+
+Conditions:
+  ShouldCreateDatabase: !Equals [!Ref CreateDatabase, 'true']
+  ShouldCreateCache: !Equals [!Ref CreateCache, 'true']
+  IsPostgreSQL: !Equals [!Ref DatabaseEngine, 'postgres']
+  IsMySQL: !Equals [!Ref DatabaseEngine, 'mysql']
+
+Resources:
+  # Database Subnet Group
+  DatabaseSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Condition: ShouldCreateDatabase
+    Properties:
+      DBSubnetGroupName: !Sub '${Environment}-db-subnet-group'
+      DBSubnetGroupDescription: Subnet group for RDS database
+      SubnetIds:
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnet1a'
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnet1b'
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-db-subnet-group'
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Cache Subnet Group
+  CacheSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Condition: ShouldCreateCache
+    Properties:
+      CacheSubnetGroupName: !Sub '${Environment}-cache-subnet-group'
+      Description: Subnet group for ElastiCache
+      SubnetIds:
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnet1a'
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnet1b'
+
+  # Database Security Group
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: ShouldCreateDatabase
+    Properties:
+      GroupName: !Sub '${Environment}-db-sg'
+      GroupDescription: Security group for RDS database
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VPC'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !If [IsPostgreSQL, 5432, 3306]
+          ToPort: !If [IsPostgreSQL, 5432, 3306]
+          CidrIp: 10.0.0.0/16
+          Description: Database access from VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-db-sg'
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Cache Security Group
+  CacheSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: ShouldCreateCache
+    Properties:
+      GroupName: !Sub '${Environment}-cache-sg'
+      GroupDescription: Security group for ElastiCache
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VPC'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          CidrIp: 10.0.0.0/16
+          Description: Redis access from VPC
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-cache-sg'
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Database Password Secret
+  DatabasePasswordSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: ShouldCreateDatabase
+    Properties:
+      Name: !Sub '${Environment}/database/password'
+      Description: Database password for RDS instance
+      GenerateSecretString:
+        SecretStringTemplate: !Sub '{"username": "${DatabaseUsername}"}'
+        GenerateStringKey: 'password'
+        PasswordLength: 32
+        ExcludeCharacters: '"@/\'
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-db-password'
+        - Key: Environment
+          Value: !Ref Environment
+
+  # RDS Database Instance
+  DatabaseInstance:
+    Type: AWS::RDS::DBInstance
+    Condition: ShouldCreateDatabase
+    DeletionPolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub '${Environment}-database'
+      DBInstanceClass: !Ref DatabaseInstanceType
+      Engine: !Ref DatabaseEngine
+      EngineVersion: !If [IsPostgreSQL, '15.4', '8.0.35']
+      AllocatedStorage: !Ref DatabaseStorage
+      StorageType: gp3
+      StorageEncrypted: true
+      DBName: !Ref DatabaseName
+      MasterUsername: !Ref DatabaseUsername
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${DatabasePasswordSecret}:SecretString:password}}'
+      VPCSecurityGroups:
+        - !Ref DatabaseSecurityGroup
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      BackupRetentionPeriod: 7
+      MultiAZ: false
+      PubliclyAccessible: false
+      DeletionProtection: false
+      EnablePerformanceInsights: true
+      PerformanceInsightsRetentionPeriod: 7
+      MonitoringInterval: 60
+      MonitoringRoleArn: !GetAtt DatabaseMonitoringRole.Arn
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-database'
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Database Monitoring Role
+  DatabaseMonitoringRole:
+    Type: AWS::IAM::Role
+    Condition: ShouldCreateDatabase
+    Properties:
+      RoleName: !Sub '${Environment}-rds-monitoring-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: monitoring.rds.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonRDSEnhancedMonitoringRole
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ElastiCache Redis Cluster
+  CacheCluster:
+    Type: AWS::ElastiCache::CacheCluster
+    Condition: ShouldCreateCache
+    Properties:
+      CacheClusterId: !Sub '${Environment}-redis'
+      Engine: redis
+      EngineVersion: '7.0'
+      CacheNodeType: !Ref CacheInstanceType
+      NumCacheNodes: 1
+      Port: 6379
+      VpcSecurityGroupIds:
+        - !Ref CacheSecurityGroup
+      CacheSubnetGroupName: !Ref CacheSubnetGroup
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-redis'
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Database Connection Secret
+  DatabaseConnectionSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: ShouldCreateDatabase
+    Properties:
+      Name: !Sub '${Environment}/database/connection'
+      Description: Database connection details
+      SecretString: !Sub |
+        {
+          "engine": "${DatabaseEngine}",
+          "host": "${DatabaseInstance.Endpoint.Address}",
+          "port": "${DatabaseInstance.Endpoint.Port}",
+          "dbname": "${DatabaseName}",
+          "username": "${DatabaseUsername}",
+          "password": "{{resolve:secretsmanager:${DatabasePasswordSecret}:SecretString:password}}"
+        }
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-db-connection'
+        - Key: Environment
+          Value: !Ref Environment
+
+Outputs:
+  DatabaseEndpoint:
+    Description: RDS database endpoint
+    Value: !If [ShouldCreateDatabase, !GetAtt DatabaseInstance.Endpoint.Address, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-DatabaseEndpoint'
+    Condition: ShouldCreateDatabase
+
+  DatabasePort:
+    Description: RDS database port
+    Value: !If [ShouldCreateDatabase, !GetAtt DatabaseInstance.Endpoint.Port, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-DatabasePort'
+    Condition: ShouldCreateDatabase
+
+  DatabaseName:
+    Description: Database name
+    Value: !If [ShouldCreateDatabase, !Ref DatabaseName, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-DatabaseName'
+    Condition: ShouldCreateDatabase
+
+  DatabaseConnectionSecretArn:
+    Description: ARN of the database connection secret
+    Value: !If [ShouldCreateDatabase, !Ref DatabaseConnectionSecret, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-DatabaseConnectionSecretArn'
+    Condition: ShouldCreateDatabase
+
+  CacheEndpoint:
+    Description: ElastiCache Redis endpoint
+    Value: !If [ShouldCreateCache, !GetAtt CacheCluster.RedisEndpoint.Address, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-CacheEndpoint'
+    Condition: ShouldCreateCache
+
+  CachePort:
+    Description: ElastiCache Redis port
+    Value: !If [ShouldCreateCache, !GetAtt CacheCluster.RedisEndpoint.Port, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-CachePort'
+    Condition: ShouldCreateCache

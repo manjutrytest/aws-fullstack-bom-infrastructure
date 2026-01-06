@@ -1,0 +1,278 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Security infrastructure stack - WAF, Security Groups'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: development
+    Description: Environment name
+  
+  CreateWAF:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create Web Application Firewall
+  
+  FrontendStackName:
+    Type: String
+    Default: frontend-stack
+    Description: Name of the frontend stack
+
+Conditions:
+  ShouldCreateWAF: !Equals [!Ref CreateWAF, 'true']
+
+Resources:
+  # WAF Web ACL
+  WebACL:
+    Type: AWS::WAFv2::WebACL
+    Condition: ShouldCreateWAF
+    Properties:
+      Name: !Sub '${Environment}-web-acl'
+      Description: Web ACL for frontend protection
+      Scope: CLOUDFRONT
+      DefaultAction:
+        Allow: {}
+      Rules:
+        # AWS Managed Rule - Common Rule Set
+        - Name: AWSManagedRulesCommonRuleSet
+          Priority: 1
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: CommonRuleSetMetric
+        
+        # AWS Managed Rule - Known Bad Inputs
+        - Name: AWSManagedRulesKnownBadInputsRuleSet
+          Priority: 2
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesKnownBadInputsRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: KnownBadInputsRuleSetMetric
+        
+        # Rate Limiting Rule
+        - Name: RateLimitRule
+          Priority: 3
+          Action:
+            Block: {}
+          Statement:
+            RateBasedStatement:
+              Limit: 2000
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: RateLimitRuleMetric
+        
+        # Geo Blocking Rule (optional - blocks specific countries)
+        - Name: GeoBlockingRule
+          Priority: 4
+          Action:
+            Block: {}
+          Statement:
+            GeoMatchStatement:
+              CountryCodes:
+                - CN  # China
+                - RU  # Russia
+                - KP  # North Korea
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: GeoBlockingRuleMetric
+        
+        # SQL Injection Protection
+        - Name: AWSManagedRulesSQLiRuleSet
+          Priority: 5
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesSQLiRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: SQLiRuleSetMetric
+      
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub '${Environment}WebACL'
+      
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-web-acl'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: WebApplicationFirewall
+
+  # CloudWatch Log Group for WAF
+  WAFLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: ShouldCreateWAF
+    Properties:
+      LogGroupName: !Sub '/aws/wafv2/${Environment}-web-acl'
+      RetentionInDays: 30
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: WAFLogs
+
+  # WAF Logging Configuration
+  WAFLoggingConfiguration:
+    Type: AWS::WAFv2::LoggingConfiguration
+    Condition: ShouldCreateWAF
+    Properties:
+      ResourceArn: !GetAtt WebACL.Arn
+      LogDestinationConfigs:
+        - !Sub '${WAFLogGroup.Arn}:*'
+      LoggingFilter:
+        DefaultBehavior: KEEP
+        Filters:
+          - Behavior: KEEP
+            Conditions:
+              - ActionCondition:
+                  Action: BLOCK
+            Requirement: MEETS_ANY
+
+  # CloudWatch Dashboard for Security Monitoring
+  SecurityDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Condition: ShouldCreateWAF
+    Properties:
+      DashboardName: !Sub '${Environment}-security-dashboard'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "metrics": [
+                  [ "AWS/WAFV2", "AllowedRequests", "WebACL", "${WebACL}", "Rule", "ALL", "Region", "CloudFront" ],
+                  [ ".", "BlockedRequests", ".", ".", ".", ".", ".", "." ]
+                ],
+                "view": "timeSeries",
+                "stacked": false,
+                "region": "us-east-1",
+                "title": "WAF Requests",
+                "period": 300
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "metrics": [
+                  [ "AWS/WAFV2", "BlockedRequests", "WebACL", "${WebACL}", "Rule", "RateLimitRule", "Region", "CloudFront" ],
+                  [ ".", ".", ".", ".", ".", "GeoBlockingRule", ".", "." ],
+                  [ ".", ".", ".", ".", ".", "AWSManagedRulesCommonRuleSet", ".", "." ]
+                ],
+                "view": "timeSeries",
+                "stacked": true,
+                "region": "us-east-1",
+                "title": "Blocked Requests by Rule",
+                "period": 300
+              }
+            }
+          ]
+        }
+
+  # CloudWatch Alarms for Security Events
+  HighBlockedRequestsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ShouldCreateWAF
+    Properties:
+      AlarmName: !Sub '${Environment}-high-blocked-requests'
+      AlarmDescription: High number of blocked requests detected
+      MetricName: BlockedRequests
+      Namespace: AWS/WAFV2
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 100
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: WebACL
+          Value: !Ref WebACL
+        - Name: Rule
+          Value: ALL
+        - Name: Region
+          Value: CloudFront
+      TreatMissingData: notBreaching
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: SecurityMonitoring
+
+  RateLimitAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ShouldCreateWAF
+    Properties:
+      AlarmName: !Sub '${Environment}-rate-limit-triggered'
+      AlarmDescription: Rate limiting rule triggered
+      MetricName: BlockedRequests
+      Namespace: AWS/WAFV2
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: WebACL
+          Value: !Ref WebACL
+        - Name: Rule
+          Value: RateLimitRule
+        - Name: Region
+          Value: CloudFront
+      TreatMissingData: notBreaching
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: SecurityMonitoring
+
+Outputs:
+  WebACLArn:
+    Description: ARN of the Web ACL
+    Value: !If [ShouldCreateWAF, !GetAtt WebACL.Arn, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-WebACLArn'
+    Condition: ShouldCreateWAF
+
+  WebACLId:
+    Description: ID of the Web ACL
+    Value: !If [ShouldCreateWAF, !Ref WebACL, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-WebACLId'
+    Condition: ShouldCreateWAF
+
+  SecurityDashboardURL:
+    Description: URL of the security monitoring dashboard
+    Value: !If 
+      - ShouldCreateWAF
+      - !Sub 'https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${Environment}-security-dashboard'
+      - ''
+    Export:
+      Name: !Sub '${AWS::StackName}-SecurityDashboardURL'
+    Condition: ShouldCreateWAF

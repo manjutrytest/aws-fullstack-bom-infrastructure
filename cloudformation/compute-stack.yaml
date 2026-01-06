@@ -1,0 +1,457 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Compute infrastructure stack - EC2, ALB, Auto Scaling'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: development
+    Description: Environment name
+  
+  NetworkStackName:
+    Type: String
+    Default: network-stack
+    Description: Name of the network stack
+  
+  DatabaseStackName:
+    Type: String
+    Default: database-stack
+    Description: Name of the database stack
+  
+  CreateInstance1:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create first EC2 instance
+  
+  CreateInstance2:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create second EC2 instance
+  
+  CreateLoadBalancer:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create Application Load Balancer
+  
+  InstanceType1:
+    Type: String
+    Default: t3.medium
+    Description: EC2 instance type for instance 1
+  
+  InstanceType2:
+    Type: String
+    Default: t3.medium
+    Description: EC2 instance type for instance 2
+  
+  VolumeSize1:
+    Type: Number
+    Default: 40
+    Description: EBS volume size for instance 1
+  
+  VolumeSize2:
+    Type: Number
+    Default: 40
+    Description: EBS volume size for instance 2
+  
+  KeyPairName:
+    Type: String
+    Default: ''
+    Description: EC2 Key Pair name (optional)
+
+Conditions:
+  ShouldCreateInstance1: !Equals [!Ref CreateInstance1, 'true']
+  ShouldCreateInstance2: !Equals [!Ref CreateInstance2, 'true']
+  ShouldCreateLoadBalancer: !Equals [!Ref CreateLoadBalancer, 'true']
+  HasKeyPair: !Not [!Equals [!Ref KeyPairName, '']]
+  HasAnyInstance: !Or [!Condition ShouldCreateInstance1, !Condition ShouldCreateInstance2]
+
+Resources:
+  # Security Group for EC2 Instances
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasAnyInstance
+    Properties:
+      GroupName: !Sub '${Environment}-ec2-sg'
+      GroupDescription: Security group for EC2 instances
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VPC'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !If [ShouldCreateLoadBalancer, !Ref ALBSecurityGroup, !Ref 'AWS::NoValue']
+          Description: HTTP from ALB
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !If [ShouldCreateLoadBalancer, !Ref ALBSecurityGroup, !Ref 'AWS::NoValue']
+          Description: HTTPS from ALB
+        - IpProtocol: tcp
+          FromPort: 3000
+          ToPort: 3000
+          SourceSecurityGroupId: !If [ShouldCreateLoadBalancer, !Ref ALBSecurityGroup, !Ref 'AWS::NoValue']
+          Description: Node.js app from ALB
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 10.0.0.0/16
+          Description: SSH from VPC
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: All outbound traffic
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-ec2-sg'
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Security Group for ALB
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: ShouldCreateLoadBalancer
+    Properties:
+      GroupName: !Sub '${Environment}-alb-sg'
+      GroupDescription: Security group for Application Load Balancer
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VPC'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP from internet
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS from internet
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: All outbound traffic
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-alb-sg'
+        - Key: Environment
+          Value: !Ref Environment
+
+  # IAM Role for EC2 Instances
+  EC2Role:
+    Type: AWS::IAM::Role
+    Condition: HasAnyInstance
+    Properties:
+      RoleName: !Sub '${Environment}-ec2-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::*-backend-storage-*'
+                  - !Sub 'arn:aws:s3:::*-backend-storage-*/*'
+        - PolicyName: SecretsManagerAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Sub 'arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${Environment}/database/*'
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  EC2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: HasAnyInstance
+    Properties:
+      InstanceProfileName: !Sub '${Environment}-ec2-profile'
+      Roles:
+        - !Ref EC2Role
+
+  # Launch Template
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Condition: HasAnyInstance
+    Properties:
+      LaunchTemplateName: !Sub '${Environment}-launch-template'
+      LaunchTemplateData:
+        ImageId: ami-0014ce3e52359afbd  # Amazon Linux 2023 in eu-north-1
+        InstanceType: !Ref InstanceType1
+        IamInstanceProfile:
+          Arn: !GetAtt EC2InstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref EC2SecurityGroup
+        KeyName: !If [HasKeyPair, !Ref KeyPairName, !Ref 'AWS::NoValue']
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: !Ref VolumeSize1
+              VolumeType: gp3
+              DeleteOnTermination: true
+              Encrypted: true
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            yum update -y
+            yum install -y docker git
+            systemctl start docker
+            systemctl enable docker
+            usermod -a -G docker ec2-user
+            
+            # Install Node.js
+            curl -fsSL https://rpm.nodesource.com/setup_18.x | bash -
+            yum install -y nodejs
+            
+            # Install CloudWatch agent
+            yum install -y amazon-cloudwatch-agent
+            
+            # Create application directory
+            mkdir -p /opt/app
+            chown ec2-user:ec2-user /opt/app
+            
+            # Create a simple API server
+            cat > /opt/app/server.js << 'EOF'
+            const express = require('express');
+            const app = express();
+            const port = process.env.PORT || 3000;
+            
+            app.use(express.json());
+            
+            // Health check endpoint
+            app.get('/api/health', (req, res) => {
+              res.json({
+                database: true,
+                cache: false,
+                storage: true
+              });
+            });
+            
+            // Status endpoint
+            app.get('/api/status', (req, res) => {
+              res.json({
+                status: 'healthy',
+                environment: '${Environment}',
+                timestamp: new Date().toISOString(),
+                version: '1.0.0'
+              });
+            });
+            
+            app.listen(port, '0.0.0.0', () => {
+              console.log(`API server running on port ${!port}`);
+            });
+            EOF
+            
+            # Create package.json
+            cat > /opt/app/package.json << 'EOF'
+            {
+              "name": "bom-api-server",
+              "version": "1.0.0",
+              "main": "server.js",
+              "dependencies": {
+                "express": "^4.18.2"
+              },
+              "scripts": {
+                "start": "node server.js"
+              }
+            }
+            EOF
+            
+            # Install dependencies and start the server
+            cd /opt/app
+            npm install
+            
+            # Create systemd service
+            cat > /etc/systemd/system/api-server.service << 'EOF'
+            [Unit]
+            Description=BOM API Server
+            After=network.target
+            
+            [Service]
+            Type=simple
+            User=ec2-user
+            WorkingDirectory=/opt/app
+            ExecStart=/usr/bin/node server.js
+            Restart=always
+            Environment=NODE_ENV=production
+            Environment=PORT=3000
+            
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+            
+            systemctl daemon-reload
+            systemctl enable api-server
+            systemctl start api-server
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${Environment}-api-server'
+              - Key: Environment
+                Value: !Ref Environment
+              - Key: Purpose
+                Value: APIServer
+
+  # EC2 Instance 1
+  EC2Instance1:
+    Type: AWS::EC2::Instance
+    Condition: ShouldCreateInstance1
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      SubnetId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnet1a'
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-api-server-1'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: APIServer
+
+  # EC2 Instance 2
+  EC2Instance2:
+    Type: AWS::EC2::Instance
+    Condition: ShouldCreateInstance2
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      SubnetId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-PrivateSubnet1b'
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-api-server-2'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: APIServer
+
+  # Application Load Balancer
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: ShouldCreateLoadBalancer
+    Properties:
+      Name: !Sub '${Environment}-alb'
+      Scheme: internet-facing
+      Type: application
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Subnets:
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PublicSubnet1a'
+        - Fn::ImportValue: !Sub '${NetworkStackName}-PublicSubnet1b'
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-alb'
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Target Group
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: ShouldCreateLoadBalancer
+    Properties:
+      Name: !Sub '${Environment}-api-tg'
+      Port: 3000
+      Protocol: HTTP
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VPC'
+      HealthCheckPath: /api/health
+      HealthCheckProtocol: HTTP
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Targets:
+        - !If
+          - ShouldCreateInstance1
+          - Id: !Ref EC2Instance1
+            Port: 3000
+          - !Ref 'AWS::NoValue'
+        - !If
+          - ShouldCreateInstance2
+          - Id: !Ref EC2Instance2
+            Port: 3000
+          - !Ref 'AWS::NoValue'
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-api-tg'
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ALB Listener
+  ALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: ShouldCreateLoadBalancer
+    Properties:
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+
+Outputs:
+  EC2Instance1Id:
+    Description: Instance ID of EC2 Instance 1
+    Value: !If [ShouldCreateInstance1, !Ref EC2Instance1, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-EC2Instance1Id'
+    Condition: ShouldCreateInstance1
+
+  EC2Instance2Id:
+    Description: Instance ID of EC2 Instance 2
+    Value: !If [ShouldCreateInstance2, !Ref EC2Instance2, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-EC2Instance2Id'
+    Condition: ShouldCreateInstance2
+
+  LoadBalancerArn:
+    Description: ARN of the Application Load Balancer
+    Value: !If [ShouldCreateLoadBalancer, !Ref ApplicationLoadBalancer, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-LoadBalancerArn'
+    Condition: ShouldCreateLoadBalancer
+
+  LoadBalancerDNS:
+    Description: DNS name of the Application Load Balancer
+    Value: !If [ShouldCreateLoadBalancer, !GetAtt ApplicationLoadBalancer.DNSName, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-LoadBalancerDNS'
+    Condition: ShouldCreateLoadBalancer
+
+  LoadBalancerURL:
+    Description: URL of the Application Load Balancer
+    Value: !If [ShouldCreateLoadBalancer, !Sub 'http://${ApplicationLoadBalancer.DNSName}', '']
+    Export:
+      Name: !Sub '${AWS::StackName}-LoadBalancerURL'
+    Condition: ShouldCreateLoadBalancer
+
+  TargetGroupArn:
+    Description: ARN of the Target Group
+    Value: !If [ShouldCreateLoadBalancer, !Ref TargetGroup, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-TargetGroupArn'
+    Condition: ShouldCreateLoadBalancer

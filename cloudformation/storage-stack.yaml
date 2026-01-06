@@ -1,0 +1,153 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Storage infrastructure stack - S3 buckets for backend storage'
+
+Parameters:
+  Environment:
+    Type: String
+    Default: development
+    Description: Environment name
+  
+  CreateBackendBucket:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Create S3 bucket for backend storage
+  
+  BackendBucketName:
+    Type: String
+    Default: ''
+    Description: S3 bucket name for backend storage
+
+Conditions:
+  ShouldCreateBackendBucket: !Equals [!Ref CreateBackendBucket, 'true']
+
+Resources:
+  # S3 Bucket for Backend Storage
+  BackendStorageBucket:
+    Type: AWS::S3::Bucket
+    Condition: ShouldCreateBackendBucket
+    Properties:
+      BucketName: !Ref BackendBucketName
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionToIA
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 30
+                StorageClass: STANDARD_IA
+              - TransitionInDays: 90
+                StorageClass: GLACIER
+              - TransitionInDays: 365
+                StorageClass: DEEP_ARCHIVE
+          - Id: DeleteIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: DeleteOldVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 90
+      NotificationConfiguration:
+        CloudWatchConfigurations:
+          - Event: s3:ObjectCreated:*
+            CloudWatchConfiguration:
+              LogGroupName: !Ref S3LogGroup
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [GET, PUT, POST, DELETE, HEAD]
+            AllowedOrigins: ['*']
+            MaxAge: 3600
+      Tags:
+        - Key: Name
+          Value: !Sub '${Environment}-backend-storage'
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: BackendStorage
+
+  # CloudWatch Log Group for S3 access logs
+  S3LogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: ShouldCreateBackendBucket
+    Properties:
+      LogGroupName: !Sub '/aws/s3/${Environment}-backend-storage'
+      RetentionInDays: 30
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: S3AccessLogs
+
+  # S3 Bucket Policy for Backend Access
+  BackendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: ShouldCreateBackendBucket
+    Properties:
+      Bucket: !Ref BackendStorageBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureConnections
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !Sub '${BackendStorageBucket}/*'
+              - !GetAtt BackendStorageBucket.Arn
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+          - Sid: AllowEC2Access
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:role/${Environment}-ec2-role'
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:ListBucket
+            Resource:
+              - !Sub '${BackendStorageBucket}/*'
+              - !GetAtt BackendStorageBucket.Arn
+
+Outputs:
+  BackendBucketName:
+    Description: Name of the backend storage S3 bucket
+    Value: !If [ShouldCreateBackendBucket, !Ref BackendStorageBucket, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-BackendBucketName'
+    Condition: ShouldCreateBackendBucket
+
+  BackendBucketArn:
+    Description: ARN of the backend storage S3 bucket
+    Value: !If [ShouldCreateBackendBucket, !GetAtt BackendStorageBucket.Arn, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-BackendBucketArn'
+    Condition: ShouldCreateBackendBucket
+
+  BackendBucketDomainName:
+    Description: Domain name of the backend storage S3 bucket
+    Value: !If [ShouldCreateBackendBucket, !GetAtt BackendStorageBucket.DomainName, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-BackendBucketDomainName'
+    Condition: ShouldCreateBackendBucket
+
+  BackendBucketRegionalDomainName:
+    Description: Regional domain name of the backend storage S3 bucket
+    Value: !If [ShouldCreateBackendBucket, !GetAtt BackendStorageBucket.RegionalDomainName, '']
+    Export:
+      Name: !Sub '${AWS::StackName}-BackendBucketRegionalDomainName'
+    Condition: ShouldCreateBackendBucket
